@@ -11,11 +11,25 @@ import type { Worker } from "./Worker.ts";
 export type InferEnv<W> =
   W extends Effect.Effect<infer A, infer _E, infer _R>
     ? InferEnv<A>
-    : W extends Worker<any>
-      ? InferEnv<Exclude<W["Props"]["env"], undefined>>
-      : {
-          [k in keyof W]: GetBindingType<W[k]>;
-        };
+    : // Unwrap a class constructor (e.g. `typeof MyWorker` for a
+      // self-referential `class W extends Cloudflare.Worker<W, ...>()() {}`)
+      // to its instance type before probing for the Worker branch. Recursing
+      // through `InferEnv<W["Props"]["env"]>` on the self-reference never
+      // bottoms out and trips TS2589.
+      W extends abstract new (...args: any) => infer I
+      ? InferEnv<I>
+      : W extends Worker<any>
+        ? // Inline the env mapped-type instead of recursing through
+          // `InferEnv` so the self-referential `Props["env"]` resolves in one
+          // step rather than re-entering the (potentially infinite) chain.
+          {
+            [k in keyof Exclude<W["Props"]["env"], undefined>]: GetBindingType<
+              Exclude<W["Props"]["env"], undefined>[k]
+            >;
+          }
+        : {
+            [k in keyof W]: GetBindingType<W[k]>;
+          };
 
 export type GetBindingType<T> =
   T extends Effect.Effect<infer A, infer _E, infer _R>

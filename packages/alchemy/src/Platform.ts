@@ -75,13 +75,25 @@ export interface Platform<
   Provider: Provider<Resource>;
 
   <Self, Shape, Deps = never>(): {
-    <PropsReq = never>(
+    // Capture the declared `env` literal into a `const` type param so the
+    // bindings shape survives into the returned Resource. Without this, the
+    // modular form resolves `Resource["Props"]["env"]` to `any` (since
+    // `Resource = Worker<any>`), erasing the env literal — unlike the
+    // functional overload, which threads the bindings through a type param.
+    <
+      const Bindings extends BindingsOf<Resource> = BindingsOf<Resource>,
+      PropsReq = never,
+    >(
       id: string,
       props:
-        | InputProps<Resource["Props"]>
-        | Effect.Effect<InputProps<Resource["Props"]>, never, PropsReq>,
+        | InputProps<WithBindings<Resource, Bindings>["Props"]>
+        | Effect.Effect<
+            InputProps<WithBindings<Resource, Bindings>["Props"]>,
+            never,
+            PropsReq
+          >,
     ): Effect.Effect<
-      Resource & Rpc<Self> & Dependencies<Deps>,
+      WithBindings<Resource, Bindings> & Rpc<Self> & Dependencies<Deps>,
       never,
       Resource["Providers"] | PropsReq
     > & {
@@ -180,6 +192,20 @@ export interface Platform<
 type MakeShape<Shape, BaseShape> = Shape extends never | undefined | void
   ? BaseShape
   : Shape & BaseShape;
+
+/** The declared `env` bindings literal of a Resource, or `never`. */
+type BindingsOf<Resource> = Resource extends { Props: { env?: infer E } }
+  ? E
+  : never;
+
+/** Re-thread a captured `env` bindings literal onto a Resource's Props. */
+type WithBindings<Resource, Bindings> = Resource extends { Props: infer P }
+  ? Omit<Resource, "Props"> & {
+      Props: Omit<P, "env"> & {
+        env?: Bindings;
+      };
+    }
+  : Resource;
 
 export const Platform = <
   R extends ResourceLike<
