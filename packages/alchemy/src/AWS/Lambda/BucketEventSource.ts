@@ -23,7 +23,7 @@ import { Permission as LambdaPermission } from "./Permission.ts";
  * This layer listens for bucket notifications routed through the Lambda runtime
  * and exposes them as an `Effect.Stream`, while the companion policy configures
  * the invoke permission and bucket notification binding during deployment.
- *
+ * @binding
  * @section Wiring Events
  * @example Listen for Object Created Events
  * ```typescript
@@ -113,13 +113,25 @@ export const BucketEventSourcePolicyLive = BucketEventSourcePolicy.layer.effect(
       bucket: Bucket,
       {
         events: Events = ["s3:ObjectCreated:*"],
+        prefix,
+        suffix,
       }: {
         events?: S3EventType[];
+        prefix?: string;
+        suffix?: string;
       } = {},
     ) {
       if (Lambda.isFunction(host)) {
+        const filterRules = [
+          ...(prefix !== undefined
+            ? [{ Name: "prefix" as const, Value: prefix }]
+            : []),
+          ...(suffix !== undefined
+            ? [{ Name: "suffix" as const, Value: suffix }]
+            : []),
+        ];
         yield* Permission(`AWS.Lambda.InvokeFunction(${bucket.LogicalId})`, {
-          action: "lambda.InvokeFunction",
+          action: "lambda:InvokeFunction",
           functionName: host.functionName,
           principal: "s3.amazonaws.com",
           sourceArn: bucket.bucketArn,
@@ -130,6 +142,9 @@ export const BucketEventSourcePolicyLive = BucketEventSourcePolicy.layer.effect(
               {
                 LambdaFunctionArn: host.functionArn,
                 Events,
+                ...(filterRules.length > 0
+                  ? { Filter: { Key: { FilterRules: filterRules } } }
+                  : {}),
               },
             ],
           },

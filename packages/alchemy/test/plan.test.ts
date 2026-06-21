@@ -1,11 +1,11 @@
-import { AdoptPolicy, Unowned } from "@/AdoptPolicy";
+import { adopt, AdoptPolicy, Unowned } from "@/AdoptPolicy";
 import * as Construct from "@/Construct";
 import { dedupeBindings } from "@/Diff";
 import type { Input, InputProps } from "@/Input";
 import * as Output from "@/Output";
 import * as Plan from "@/Plan";
-import type { ResourceBinding } from "@/Resource";
 import { UnsatisfiedResourceCycle } from "@/Plan";
+import type { ResourceBinding } from "@/Resource";
 import * as Stack from "@/Stack";
 import { Stage } from "@/Stage";
 import {
@@ -18,6 +18,7 @@ import {
 import * as Test from "@/Test/Vitest";
 import { describe, expect } from "@effect/vitest";
 import * as Cause from "effect/Cause";
+import * as Config from "effect/Config";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
@@ -28,7 +29,9 @@ import {
   BindingTarget,
   Bucket,
   Function,
+  KindStablesResource,
   NoPrecreateBindingTarget,
+  OverrideStablesResource,
   Queue,
   TestLayers,
   TestResource,
@@ -64,7 +67,7 @@ const resolveStackId = Effect.gen(function* () {
 const seed = (resources: Record<string, ResourceState>) =>
   Effect.gen(function* () {
     const { name, stage } = yield* resolveStackId;
-    const state = yield* State;
+    const state = yield* yield* State;
     for (const [fqn, value] of Object.entries(resources)) {
       yield* state.set({ stack: name, stage, fqn, value });
     }
@@ -275,6 +278,46 @@ test(
         "empty object",
       ),
     });
+  }),
+);
+
+test(
+  "plan downstream resources when a stable kind shadows an output discriminator",
+  Effect.gen(function* () {
+    yield* seed({
+      Database: {
+        instanceId,
+        providerVersion: 0,
+        logicalId: "Database",
+        fqn: "Database",
+        namespace: undefined,
+        resourceType: "Test.KindStablesResource",
+        status: "created",
+        props: {
+          value: "v1",
+        },
+        attr: {
+          kind: "postgresql",
+          value: "v1",
+          upstreamKind: undefined,
+        },
+        bindings: [],
+        downstream: [],
+      },
+    });
+
+    const plan = yield* Effect.gen(function* () {
+      const database = yield* KindStablesResource("Database", {
+        value: "v2",
+      });
+      yield* KindStablesResource("Role", {
+        value: "role",
+        upstream: database,
+      });
+    }).pipe(makePlan);
+
+    expect(plan.resources.Database!.action).toBe("update");
+    expect(plan.resources.Role!.action).toBe("create");
   }),
 );
 
@@ -950,7 +993,7 @@ test.provider(
   "binding removals do not keep reappearing after apply",
   (scratch) =>
     Effect.gen(function* () {
-      const state = yield* State;
+      const state = yield* yield* State;
       yield* state.set({
         stack: scratch.name,
         stage: TEST_STAGE,
@@ -1977,6 +2020,32 @@ describe("Outputs should resolve to old values", () => {
   );
 
   subtest(
+    "string.flatMap(() => Output.literal(undefined))",
+    (A) => ({
+      string: A.string.pipe(Output.flatMap(() => Output.literal(undefined))),
+    }),
+    {
+      string: undefined,
+    },
+  );
+
+  subtest(
+    "string.flatMap(string => A.stringArray.map(([first]) => first))",
+    (A) => ({
+      string: A.string.pipe(
+        Output.flatMap(() =>
+          A.stringArray.pipe(
+            Output.map((stringArray) => stringArray[0]!.toUpperCase()),
+          ),
+        ),
+      ),
+    }),
+    {
+      string: "TEST-STRING",
+    },
+  );
+
+  subtest(
     "stringArray[0].toUpperCase()",
     (A) => ({
       string: A.stringArray.pipe(
@@ -2032,6 +2101,63 @@ describe("raw Resource refs in props are tracked as upstream dependencies", () =
       expect(plan.resources.A!.downstream).toEqual(["C"]);
       expect(plan.resources.B!.downstream).toEqual(["C"]);
       expect(plan.resources.C!.downstream).toEqual([]);
+    }),
+  );
+});
+
+// Teardown delete-ordering rests on the referenced resource landing in the
+// referencing resource's `downstream`, even when the reference sits inside a
+// *binding's* `data` (not a prop). This is the `Cloudflare.FlagshipApp` shape:
+// a Worker's init binds the app via
+//   worker.bind(sid, { bindings: [{ type: "flagship", appId: app.appId }] })
+// so the app must carry the worker in `downstream` — without it `collectGarbage`
+// deletes the app concurrently with the worker that still references it and CF
+// rejects with `Conflict: cannot delete app … referenced by Worker script(s)`.
+//
+// The edge is only captured when the reference is a live `Output` expr (an
+// attribute access like `app.appId`, which `upstreamAny` resolves to the app's
+// FQN). A value that was *resolved* to a plain string before reaching the
+// binding data carries no resource ref, so no edge lands — the second case below
+// pins that boundary so a future change that eagerly resolves binding attrs is
+// caught as the delete-ordering regression it would be.
+describe("resource refs inside binding data are tracked as upstream dependencies", () => {
+  test(
+    "an attribute ref in a binding's nested data populates the upstream's downstream",
+    Effect.gen(function* () {
+      const plan = yield* Effect.gen(function* () {
+        const App = yield* BindingTarget("App", { name: "app" });
+        const Worker = yield* Function("Worker", { name: "worker" });
+        // Mirror FlagshipBindingPolicyLive: a worker binds the app, carrying a
+        // live attribute ref (`App.string` stands in for `app.appId`) nested
+        // inside `data.bindings[0]`.
+        yield* Worker.bind("App", {
+          bindings: [{ type: "flagship", name: "App", appId: App.string }],
+        } as any);
+      }).pipe(makePlan);
+
+      // The app deletes AFTER the worker (worker is its downstream dependent).
+      expect(plan.resources.App!.downstream).toEqual(["Worker"]);
+      expect(plan.resources.Worker!.downstream).toEqual([]);
+    }),
+  );
+
+  test(
+    "a binding whose data was resolved to a plain value carries no upstream edge",
+    Effect.gen(function* () {
+      const plan = yield* Effect.gen(function* () {
+        const App = yield* BindingTarget("App", { name: "app" });
+        const Worker = yield* Function("Worker", { name: "worker" });
+        // A resolved string — no live `Output` ref — so there is nothing for
+        // `upstreamAny` to extract and no delete-ordering edge is created.
+        yield* Worker.bind("App", {
+          bindings: [
+            { type: "flagship", name: "App", appId: "resolved-app-id" },
+          ],
+        } as any);
+      }).pipe(makePlan);
+
+      expect(plan.resources.App!.downstream).toEqual([]);
+      expect(plan.resources.Worker!.downstream).toEqual([]);
     }),
   );
 });
@@ -2132,6 +2258,15 @@ describe("stable properties should not cause downstream changes", () => {
     }),
   );
 
+  subtest(
+    "A.stableString.flatMap((string) => Output.literal(string.toUpperCase()))",
+    (A) => ({
+      string: A.stableString.pipe(
+        Output.flatMap((string) => Output.literal(string.toUpperCase())),
+      ),
+    }),
+  );
+
   subtest("A.stableArray", (A) => ({
     stringArray: A.stableArray,
   }));
@@ -2155,6 +2290,100 @@ describe("stable properties should not cause downstream changes", () => {
         ),
       ),
     }),
+  );
+});
+
+describe("diff.stables overrides provider.stables", () => {
+  // `A` is an OverrideStablesResource: provider `stables` is
+  // ["providerStable", "sharedStable"], but its `diff` returns
+  // ["diffStable", "sharedStable"] on a `string` change. The two lists
+  // disagree, so this exercises the override (not merge) semantics.
+  const seedUpstreamAndDownstream = (downstreamOldString: string) =>
+    seed({
+      A: {
+        instanceId,
+        providerVersion: 0,
+        logicalId: "A",
+        fqn: "A",
+        namespace: undefined,
+        resourceType: "Test.OverrideStablesResource",
+        status: "created",
+        props: { string: "old" },
+        attr: {
+          string: "old",
+          providerStable: "provider-A",
+          diffStable: "diff-A",
+          sharedStable: "shared-A",
+        },
+        downstream: [],
+        bindings: [],
+      },
+      B: {
+        instanceId,
+        providerVersion: 0,
+        logicalId: "B",
+        fqn: "B",
+        namespace: undefined,
+        resourceType: "Test.TestResource",
+        status: "created",
+        props: { string: downstreamOldString },
+        attr: {
+          string: downstreamOldString,
+          stableString: "B",
+          stableArray: ["B"],
+        },
+        downstream: [],
+        bindings: [],
+      },
+    });
+
+  const subtest = (
+    description: string,
+    accessor: (A: OverrideStablesResource) => any,
+    downstreamOldString: string,
+    expectedBAction: "update" | "noop",
+  ) =>
+    test(
+      description,
+      Effect.gen(function* () {
+        yield* seedUpstreamAndDownstream(downstreamOldString);
+        const plan = yield* Effect.gen(function* () {
+          const A = yield* OverrideStablesResource("A", { string: "new" });
+          yield* TestResource("B", { string: accessor(A) });
+        }).pipe(makePlan);
+
+        // A always updates: its `string` prop changed.
+        expect(plan.resources.A!.action).toBe("update");
+        expect(plan.resources.B!.action).toBe(expectedBAction);
+      }),
+    );
+
+  // `providerStable` is in `provider.stables` but OMITTED from the
+  // `diff.stables` returned for this update. Because `diff.stables` now
+  // overrides `provider.stables`, it is treated as changed and the
+  // downstream re-plans (update). Under the old merge it would wrongly
+  // stay stable and the downstream would no-op.
+  subtest(
+    "provider-only stable omitted by diff is treated as changed downstream",
+    (A) => A.providerStable,
+    "provider-A",
+    "update",
+  );
+
+  // `diffStable` is only in `diff.stables` -> stays stable -> downstream no-op.
+  subtest(
+    "diff-only stable keeps downstream stable",
+    (A) => A.diffStable,
+    "diff-A",
+    "noop",
+  );
+
+  // `sharedStable` is in both lists -> stays stable -> downstream no-op.
+  subtest(
+    "shared stable keeps downstream stable",
+    (A) => A.sharedStable,
+    "shared-A",
+    "noop",
   );
 });
 
@@ -2323,6 +2552,59 @@ describe("unresolved plan inputs in diff should conservatively update", () => {
 
       expect(plan.resources.A.action).toBe("create");
       expect(plan.resources.B.action).toBe("update");
+    }),
+  );
+});
+
+describe("Config props are resolved through plan", () => {
+  test(
+    "a Config prop is resolved to its concrete value in the plan",
+    Effect.gen(function* () {
+      const plan = yield* Effect.gen(function* () {
+        yield* TestResource("A", {
+          string: Config.succeed("resolved-config-value") as any,
+        });
+      }).pipe(makePlan);
+
+      const node: any = plan.resources.A!;
+      expect(node.action).toBe("create");
+      const props = node.props as TestResourceProps;
+      expect(Config.isConfig(props.string)).toBe(false);
+      expect(props.string).toBe("resolved-config-value");
+    }),
+  );
+
+  test(
+    "a Config resolving to a Redacted keeps it wrapped in the plan",
+    Effect.gen(function* () {
+      const plan = yield* Effect.gen(function* () {
+        yield* TestResource("A", {
+          string: "x",
+          redacted: Config.succeed(Redacted.make("hunter2")) as any,
+        });
+      }).pipe(makePlan);
+
+      const node: any = plan.resources.A!;
+      expect(node.action).toBe("create");
+      const props = node.props as TestResourceProps;
+      expect(Redacted.isRedacted(props.redacted)).toBe(true);
+      expect(Redacted.value(props.redacted!)).toBe("hunter2");
+    }),
+  );
+
+  test(
+    "a Config nested inside an object prop is resolved in the plan",
+    Effect.gen(function* () {
+      const plan = yield* Effect.gen(function* () {
+        yield* TestResource("A", {
+          object: { string: Config.succeed("nested") as any },
+        });
+      }).pipe(makePlan);
+
+      const node: any = plan.resources.A!;
+      expect(node.action).toBe("create");
+      const props = node.props as TestResourceProps;
+      expect(props.object).toEqual({ string: "nested" });
     }),
   );
 });
@@ -2561,7 +2843,7 @@ describe("engine-level adoption", () => {
       // can't detect from `props` alone.
       expect(plan.resources.Adopted!.action).toBe("update");
 
-      const state = yield* State;
+      const state = yield* yield* State;
       const persisted = yield* state.get({
         stack: TEST_STACK,
         stage: TEST_STAGE,
@@ -2591,7 +2873,7 @@ describe("engine-level adoption", () => {
       // foreign-owned to subsequent deploys).
       expect(plan.resources.Adopted!.action).toBe("update");
 
-      const state = yield* State;
+      const state = yield* yield* State;
       const persisted = yield* state.get({
         stack: TEST_STACK,
         stage: TEST_STAGE,
@@ -2648,6 +2930,57 @@ describe("engine-level adoption", () => {
   );
 
   test(
+    "Unowned read result + resource-scoped adopt(true) -> takeover even when the stack default is disabled",
+    Effect.gen(function* () {
+      const plan = yield* makeAdoptPlan(
+        Effect.gen(function* () {
+          yield* TestResource("Adopted", { string: "hello" }).pipe(adopt(true));
+        }),
+        {
+          // Stack/CLI default is OFF — only the per-resource scope opts in.
+          adopt: false,
+          readHook: () => Effect.succeed(Unowned(ownedAttrs)),
+        },
+      );
+
+      expect(plan.resources.Adopted!.action).toBe("update");
+
+      const state = yield* yield* State;
+      const persisted = yield* state.get({
+        stack: TEST_STACK,
+        stage: TEST_STAGE,
+        fqn: "Adopted",
+      });
+      expect(persisted?.status).toBe("created");
+    }),
+  );
+
+  test(
+    "Unowned read result + resource-scoped adopt(false) -> OwnedBySomeoneElse even when the stack default is enabled",
+    Effect.gen(function* () {
+      const exit = yield* makeAdoptPlan(
+        Effect.gen(function* () {
+          yield* TestResource("Foreign", { string: "hello" }).pipe(
+            adopt(false),
+          );
+        }),
+        {
+          // Stack/CLI default is ON, but the resource opts out.
+          adopt: true,
+          readHook: () => Effect.succeed(Unowned(ownedAttrs)),
+        },
+      ).pipe(Effect.exit);
+
+      expect(Exit.isFailure(exit)).toBe(true);
+      if (Exit.isFailure(exit)) {
+        const reason = exit.cause.reasons.find(Cause.isFailReason);
+        expect((reason?.error as any)?._tag).toBe("OwnedBySomeoneElse");
+        expect((reason?.error as any)?.resourceType).toBe("Test.TestResource");
+      }
+    }),
+  );
+
+  test(
     "providers without a `read` method skip the adoption probe entirely",
     Effect.gen(function* () {
       // Bucket has no `read` implementation. The engine should fall back
@@ -2671,7 +3004,7 @@ describe("RefExpr resolution", () => {
     resources: Record<string, ResourceState>,
   ) =>
     Effect.gen(function* () {
-      const state = yield* State;
+      const state = yield* yield* State;
       for (const [fqn, value] of Object.entries(resources)) {
         yield* state.set({ stack, stage, fqn, value });
       }
@@ -2776,7 +3109,7 @@ describe("RefExpr resolution", () => {
 describe("StackRefExpr resolution", () => {
   const setStackOutput = (stack: string, stage: string, value: unknown) =>
     Effect.gen(function* () {
-      const state = yield* State;
+      const state = yield* yield* State;
       yield* state.setOutput({ stack, stage, value });
     });
 

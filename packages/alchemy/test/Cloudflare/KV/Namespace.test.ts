@@ -1,6 +1,7 @@
 import * as Cloudflare from "@/Cloudflare";
 import { CloudflareEnvironment } from "@/Cloudflare/CloudflareEnvironment";
 import * as KV from "@/Cloudflare/KV/index";
+import * as Provider from "@/Provider";
 import { State } from "@/State";
 import * as Test from "@/Test/Vitest";
 import * as kv from "@distilled.cloud/cloudflare/kv";
@@ -19,7 +20,7 @@ const logLevel = Effect.provideService(
 
 test.provider("create and delete namespace with default props", (stack) =>
   Effect.gen(function* () {
-    const { accountId } = yield* CloudflareEnvironment;
+    const { accountId } = yield* yield* CloudflareEnvironment;
 
     yield* stack.destroy();
 
@@ -46,7 +47,7 @@ test.provider("create and delete namespace with default props", (stack) =>
 
 test.provider("create, update, delete namespace", (stack) =>
   Effect.gen(function* () {
-    const { accountId } = yield* CloudflareEnvironment;
+    const { accountId } = yield* yield* CloudflareEnvironment;
 
     yield* stack.destroy();
 
@@ -84,6 +85,31 @@ test.provider("create, update, delete namespace", (stack) =>
   }).pipe(logLevel),
 );
 
+// Canonical `list()` test (account-scoped collection): deploy a real
+// namespace, resolve the provider from context via `findProviderByType`,
+// call `list()`, and assert the deployed namespace appears in the
+// exhaustively-paginated result.
+test.provider("list enumerates the deployed namespace", (stack) =>
+  Effect.gen(function* () {
+    yield* stack.destroy();
+
+    const namespace = yield* stack.deploy(
+      Effect.gen(function* () {
+        return yield* KV.KVNamespace("ListNamespace");
+      }),
+    );
+
+    const provider = yield* Provider.findProvider(KV.KVNamespace);
+    const all = yield* provider.list();
+
+    expect(all.some((ns) => ns.namespaceId === namespace.namespaceId)).toBe(
+      true,
+    );
+
+    yield* stack.destroy();
+  }).pipe(logLevel),
+);
+
 // Engine-level adoption: KV namespaces have no ownership signal (Cloudflare
 // doesn't expose tags on KV), so a name match in `read` is treated as silent
 // adoption. The test wipes local state mid-run while leaving the namespace
@@ -93,7 +119,7 @@ test.provider(
   "existing namespace (matching title) is silently adopted without --adopt",
   (stack) =>
     Effect.gen(function* () {
-      const { accountId } = yield* CloudflareEnvironment;
+      const { accountId } = yield* yield* CloudflareEnvironment;
 
       yield* stack.destroy();
 
@@ -115,7 +141,7 @@ test.provider(
 
       // Phase 2: wipe local state — the namespace stays on Cloudflare.
       yield* Effect.gen(function* () {
-        const state = yield* State;
+        const state = yield* yield* State;
         yield* state.delete({
           stack: stack.name,
           stage: "test",
@@ -137,7 +163,7 @@ test.provider(
       expect(adopted.title).toEqual(title);
 
       const persisted = yield* Effect.gen(function* () {
-        const state = yield* State;
+        const state = yield* yield* State;
         return yield* state.get({
           stack: stack.name,
           stage: "test",

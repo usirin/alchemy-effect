@@ -1,26 +1,32 @@
 import type { PutScriptRequest } from "@distilled.cloud/cloudflare/workers";
-import * as Config from "effect/Config";
 import * as Effect from "effect/Effect";
 import * as Redacted from "effect/Redacted";
 import type { InputProps } from "../../Input.ts";
 import * as Output from "../../Output.ts";
 import type { ResourceBinding } from "../../Resource.ts";
 import { isYieldableEffectLike } from "../../Util/effect.ts";
-import { asEffect } from "../../Util/types.ts";
 import { isAiGateway } from "../AiGateway/AiGateway.ts";
+import { isAiSearchInstance } from "../AiSearch/AiSearchInstance.ts";
+import { isAiSearchNamespace } from "../AiSearch/AiSearchNamespace.ts";
 import { isAnalyticsEngineDataset } from "../AnalyticsEngine/AnalyticsEngineDataset.ts";
 import { isArtifacts } from "../Artifacts/Artifacts.ts";
-import { isBrowserRendering } from "../BrowserRendering/BrowserRendering.ts";
+import { isBrowser } from "../Browser/Browser.ts";
 import { isD1Database } from "../D1/D1Database.ts";
 import { isSendEmail } from "../Email/SendEmail.ts";
+import { isFlagshipApp } from "../Flagship/App.ts";
 import { isHyperdrive } from "../Hyperdrive/Hyperdrive.ts";
 import { getHyperdriveDevOrigin } from "../Hyperdrive/HyperdriveBinding.ts";
 import { isImages } from "../Images/Images.ts";
 import { isKVNamespace } from "../KV/KVNamespace.ts";
 import { isQueue } from "../Queue/Queue.ts";
 import { isR2Bucket } from "../R2/R2Bucket.ts";
+import { isRateLimit } from "../RateLimit/RateLimit.ts";
+import { isSecret } from "../SecretsStore/Secret.ts";
+import { isVectorizeIndex } from "../Vectorize/VectorizeIndex.ts";
 import { isAssets } from "./Assets.ts";
 import { isDurableObjectNamespaceLike } from "./DurableObjectNamespace.ts";
+import { isDynamicWorkerLoader } from "./DynamicWorkerLoader.ts";
+import { isVersionMetadata } from "./VersionMetadata.ts";
 import type { WorkerBindingProps } from "./Worker.ts";
 import { isWorker, type Worker, type WorkerProps } from "./Worker.ts";
 import type { WorkerBinding, WorkerBindingResource } from "./WorkerBinding.ts";
@@ -38,12 +44,18 @@ export const bindWorkerAsyncBindings = Effect.fnUntraced(function* (
       // Bindings can be passed as a plain resource value, an Effect that
       // yields a resource, or an effect-class (e.g. a `Cloudflare.Worker`
       // class). Resolve the yieldable forms before deriving binding metadata.
-      const binding = isYieldableEffectLike(bindingEff)
-        ? ((yield* bindingEff as Effect.Effect<unknown>) as WorkerBindingResource)
-        : bindingEff;
+      // Avoid yielding outputs as this requires `RuntimeContext`;
+      // allow the engine to resolve them instead.
+      const binding = (
+        isYieldableEffectLike(bindingEff) && !Output.isOutput(bindingEff)
+          ? yield* bindingEff as Effect.Effect<unknown>
+          : bindingEff
+      ) as WorkerBindingResource;
 
-      const bindingMeta: InputProps<WorkerBinding> | undefined =
-        yield* asEffect(toBinding(bindingName, binding));
+      const bindingMeta: InputProps<WorkerBinding> | undefined = toBinding(
+        bindingName,
+        binding,
+      );
 
       if (bindingMeta) {
         yield* resource.bind`${bindingName}`({
@@ -66,20 +78,14 @@ type BindingSpec = InputProps<
 const toBinding = (
   bindingName: string,
   binding: WorkerBindingResource,
-): BindingSpec | Effect.Effect<BindingSpec> | undefined => {
-  // narrowing to Config<unknown> doesn't work for us, we need any
-  const isConfig: (a: any) => a is Config.Config<any> = Config.isConfig;
-  // narrowing to Redacted<unknown> doesn't work for us, we need any
-  const isRedacted: (a: any) => a is Redacted.Redacted<any> =
-    Redacted.isRedacted;
-
+): BindingSpec => {
   if (typeof binding === "string") {
     return {
       type: "plain_text",
       name: bindingName,
       text: binding,
     };
-  } else if (isRedacted(binding)) {
+  } else if (Redacted.isRedacted(binding)) {
     const val = Redacted.value(binding);
     if (typeof val === "string") {
       return {
@@ -94,14 +100,6 @@ const toBinding = (
         text: JSON.stringify(val),
       };
     }
-  } else if (isConfig(binding)) {
-    return binding.pipe(
-      Effect.flatMap((json) => {
-        const b = toBinding(bindingName, json)!;
-        return Effect.isEffect(b) ? b : Effect.succeed(b);
-      }),
-      Effect.orDie,
-    );
   } else if (isAssets(binding)) {
     return {
       type: "assets",
@@ -118,16 +116,29 @@ const toBinding = (
       type: "images",
       name: bindingName,
     };
-  } else if (isBrowserRendering(binding)) {
+  } else if (isBrowser(binding)) {
     return {
       type: "browser",
       name: bindingName,
+    };
+  } else if (isFlagshipApp(binding)) {
+    return {
+      type: "flagship",
+      name: bindingName,
+      appId: binding.appId,
     };
   } else if (isAnalyticsEngineDataset(binding)) {
     return {
       type: "analytics_engine",
       name: bindingName,
       dataset: binding.dataset,
+    };
+  } else if (isRateLimit(binding)) {
+    return {
+      type: "ratelimit",
+      name: bindingName,
+      namespaceId: binding.namespaceId,
+      simple: binding.simple,
     };
   } else if (isSendEmail(binding)) {
     return {
@@ -178,6 +189,24 @@ const toBinding = (
       type: "ai",
       name: bindingName,
     };
+  } else if (isAiSearchInstance(binding)) {
+    // Single-instance binding: `env.NAME` is the instance itself. The
+    // `namespace` qualifies which namespace the instance lives in (the
+    // account-provided `default` when unspecified).
+    return {
+      type: "ai_search",
+      name: bindingName,
+      instanceName: binding.instanceId,
+      namespace: binding.namespace,
+    };
+  } else if (isAiSearchNamespace(binding)) {
+    // Namespace binding: `env.NAME.get(instanceName)` selects an instance
+    // within the namespace at runtime.
+    return {
+      type: "ai_search_namespace",
+      name: bindingName,
+      namespace: binding.name,
+    };
   } else if (isHyperdrive(binding)) {
     return {
       type: "hyperdrive",
@@ -189,6 +218,29 @@ const toBinding = (
       type: "service",
       name: bindingName,
       service: binding.workerName,
+    };
+  } else if (isVectorizeIndex(binding)) {
+    return {
+      type: "vectorize",
+      name: bindingName,
+      indexName: binding.indexName,
+    };
+  } else if (isSecret(binding)) {
+    return {
+      type: "secrets_store_secret",
+      name: bindingName,
+      secretName: binding.secretName,
+      storeId: binding.storeId,
+    };
+  } else if (isVersionMetadata(binding)) {
+    return {
+      type: "version_metadata",
+      name: bindingName,
+    };
+  } else if (isDynamicWorkerLoader(binding)) {
+    return {
+      type: "worker_loader",
+      name: bindingName,
     };
   } else {
     return {

@@ -1,4 +1,5 @@
 import * as Drizzle from "@/Drizzle";
+import * as Provider from "@/Provider";
 import * as Stack from "@/Stack";
 import { State } from "@/State";
 import * as Test from "@/Test/Vitest";
@@ -8,6 +9,8 @@ import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 
 const { test } = Test.make({ providers: Drizzle.providers() });
+
+const DRIZZLE_ORIGIN_UUID = "00000000-0000-0000-0000-000000000000";
 
 // Minimal drizzle-orm schema source — enough for `generateDrizzleJson`
 // to produce a non-empty snapshot.
@@ -37,12 +40,46 @@ const stageWorkspace = (initialSource: string) =>
     return { root, out, schemaPath };
   });
 
+const readSnapshots = (out: string) =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const dirs = (yield* fs.readDirectory(out))
+      .filter((name) => /^\d+_/.test(name))
+      .sort();
+    const snapshots: Array<{ id: string; prevIds: string[] }> = [];
+    for (const dir of dirs) {
+      const text = yield* fs.readFileString(
+        path.join(out, dir, "snapshot.json"),
+      );
+      snapshots.push(JSON.parse(text) as { id: string; prevIds: string[] });
+    }
+    return snapshots;
+  });
+
 const getStatus = Effect.fn(function* (fqn: string) {
-  const state = yield* State;
+  const state = yield* yield* State;
   const stk = yield* Stack.Stack;
   const s = yield* state.get({ stack: stk.name, stage: stk.stage, fqn });
   return s?.status;
 });
+
+test.provider("initial snapshot starts from the Drizzle origin", (stack) =>
+  Effect.gen(function* () {
+    const ws = yield* stageWorkspace(SCHEMA_SOURCE);
+
+    yield* stack.deploy(
+      Drizzle.Schema("app-schema", {
+        schema: ws.schemaPath,
+        out: ws.out,
+      }),
+    );
+
+    const snapshots = yield* readSnapshots(ws.out);
+    expect(snapshots).toHaveLength(1);
+    expect(snapshots[0]?.prevIds).toEqual([DRIZZLE_ORIGIN_UUID]);
+  }),
+);
 
 test.provider(
   "repeated deploys with no schema drift produce noop, not update (regression: forced update cascaded into Neon.Branch)",
@@ -87,11 +124,13 @@ test.provider(
           out: ws.out,
         }),
       );
+      const [initialSnapshot] = yield* readSnapshots(ws.out);
 
       // Write the drifted schema as a *new* file so the dynamic import
       // cache doesn't hand us the original module.
       const driftedSchemaPath = path.join(ws.root, "schema-drifted.ts");
       yield* fs.writeFileString(driftedSchemaPath, DRIFTED_SCHEMA_SOURCE);
+      yield* Effect.sleep("1 second");
 
       const drifted = yield* stack.deploy(
         Drizzle.Schema("app-schema", {
@@ -102,5 +141,20 @@ test.provider(
 
       expect(yield* getStatus("app-schema")).toEqual("updated");
       expect(drifted.snapshotHash).not.toEqual(initial.snapshotHash);
+      const snapshots = yield* readSnapshots(ws.out);
+      expect(snapshots).toHaveLength(2);
+      expect(snapshots[1]?.prevIds).toEqual([initialSnapshot?.id]);
     }),
+);
+
+test.provider("list returns [] (non-listable local build artifact)", (stack) =>
+  Effect.gen(function* () {
+    yield* stack.destroy();
+
+    const provider = yield* Provider.findProvider(Drizzle.Schema);
+    const all = yield* provider.list();
+    expect(all).toEqual([]);
+
+    yield* stack.destroy();
+  }),
 );

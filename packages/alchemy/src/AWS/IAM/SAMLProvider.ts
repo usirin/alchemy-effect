@@ -1,12 +1,12 @@
 import * as iam from "@distilled.cloud/aws/iam";
 import * as Effect from "effect/Effect";
 import * as Redacted from "effect/Redacted";
-import { AWSEnvironment } from "../Environment.ts";
 import { isResolved } from "../../Diff.ts";
 import * as Provider from "../../Provider.ts";
 import { Resource } from "../../Resource.ts";
-import type { Providers } from "../Providers.ts";
 import { createInternalTags, diffTags, hasTags } from "../../Tags.ts";
+import { AWSEnvironment } from "../Environment.ts";
+import type { Providers } from "../Providers.ts";
 import { toTagRecord, unwrapRedactedString } from "./common.ts";
 
 export interface SAMLProviderProps {
@@ -52,7 +52,7 @@ export interface SAMLProvider extends Resource<
  *
  * `SAMLProvider` registers a SAML metadata document so IAM roles can trust an
  * external workforce or application identity provider.
- *
+ * @resource
  * @section Federating with SAML
  * @example Create a SAML Identity Provider
  * ```typescript
@@ -101,13 +101,51 @@ export const SAMLProviderProvider = () =>
         tags: toTagRecord(tags.Tags),
       };
     }),
+    list: Effect.fn(function* () {
+      // IAM is global; `listSAMLProviders` enumerates every provider in the
+      // account but only returns the ARN, so hydrate each via
+      // `getSAMLProvider` + `listSAMLProviderTags` for the full Attributes.
+      const { SAMLProviderList } = yield* iam.listSAMLProviders({});
+      const arns = (SAMLProviderList ?? []).flatMap((entry) =>
+        entry.Arn ? [entry.Arn] : [],
+      );
+      const rows = yield* Effect.forEach(
+        arns,
+        (samlProviderArn) =>
+          Effect.gen(function* () {
+            const response = yield* iam
+              .getSAMLProvider({ SAMLProviderArn: samlProviderArn })
+              .pipe(
+                Effect.catchTag("NoSuchEntityException", () =>
+                  Effect.succeed(undefined),
+                ),
+              );
+            if (!response) {
+              return undefined;
+            }
+            const tags = yield* iam.listSAMLProviderTags({
+              SAMLProviderArn: samlProviderArn,
+            });
+            return {
+              samlProviderArn,
+              name: samlProviderArn.split("saml-provider/").pop() ?? "",
+              samlProviderUUID: response.SAMLProviderUUID,
+              samlMetadataDocument: response.SAMLMetadataDocument,
+              assertionEncryptionMode: response.AssertionEncryptionMode,
+              tags: toTagRecord(tags.Tags),
+            };
+          }),
+        { concurrency: 10 },
+      );
+      return rows.filter((row) => row !== undefined);
+    }),
     reconcile: Effect.fn(function* ({ id, news, output, session }) {
       const internalTags = yield* createInternalTags(id);
       const desiredTags = {
         ...internalTags,
         ...news.tags,
       };
-      const accountId = (yield* AWSEnvironment).accountId;
+      const accountId = (yield* AWSEnvironment.current).accountId;
       const samlProviderArn =
         output?.samlProviderArn ??
         `arn:aws:iam::${accountId}:saml-provider/${news.name}`;

@@ -1,9 +1,11 @@
+import * as Config from "effect/Config";
 import * as Data from "effect/Data";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
 import { asEffect } from ".//Util/types.ts";
+import { isAction, type ActionLike } from "./Action.ts";
 import {
   AdoptPolicy,
   OwnedBySomeoneElse,
@@ -41,19 +43,18 @@ import {
 } from "./Resource.ts";
 import { type StackSpec } from "./Stack.ts";
 import {
+  isActionState,
   State,
+  type ActionState,
   type CreatedResourceState,
   type CreatingResourceState,
-  isActionState,
   type RanActionState,
   type ReplacedResourceState,
   type ReplacingResourceState,
   type ResourceState,
-  type ActionState,
   type UpdatedResourceState,
   type UpdatingReourceState,
 } from "./State/index.ts";
-import { isAction, type ActionLike } from "./Action.ts";
 import { hashInput } from "./Util/hash.ts";
 import { findCycleMembers } from "./Util/scc.ts";
 
@@ -236,7 +237,7 @@ export const make = <A>(
 ): Effect.Effect<Plan<A>, never, State> =>
   // @ts-expect-error
   Effect.gen(function* () {
-    const state = yield* State;
+    const state = yield* yield* State;
 
     const resources = Object.values(stack.resources);
     const actions = Object.values(stack.actions ?? {});
@@ -331,10 +332,11 @@ export const make = <A>(
                     .pipe(providePlanScope(resource.FQN, oldState.instanceId))
                 : Effect.succeed(undefined);
 
-              const stables: string[] = [
-                ...(provider.stables ?? []),
-                ...(diff?.stables ?? []),
-              ];
+              // A present `diff.stables` is authoritative for this update and
+              // overrides `provider.stables`. We only fall back to the
+              // provider-level "always stable" list when the diff does not
+              // return one (e.g. no diff fn, or a diff that omits `stables`).
+              const stables: string[] = diff?.stables ?? provider.stables ?? [];
 
               const withStables = (output: any) =>
                 stables.length > 0
@@ -373,18 +375,25 @@ export const make = <A>(
           ));
       });
 
-    const resolveInput = (input: any): Effect.Effect<any> =>
+    const resolveInput = (input: any): Effect.Effect<any, Config.ConfigError> =>
       Effect.gen(function* () {
         if (!input) {
           return input;
         } else if (Output.isExpr(input)) {
           return yield* resolveOutput(input);
-        } else if (Redacted.isRedacted(input)) {
-          return input;
-        } else if (Duration.isDuration(input)) {
-          // Duration is an opaque value; walking its internal `.value`
-          // would destroy the prototype and produce a plain `{ value: ... }`
-          // object that downstream consumers can't interpret.
+        } else if (Config.isConfig(input)) {
+          // Config is a lazy reference to the deploy environment. Resolve it
+          // here so the concrete value flows into diffing/hashing (an opaque
+          // Config hashes the same regardless of the underlying value) and so
+          // providers receive a resolved value instead of a Config object.
+          // `Config.redacted` resolves to a `Redacted`, which stays opaque via
+          // the branch below.
+          return yield* resolveInput(yield* input);
+        } else if (Duration.isDuration(input) || Redacted.isRedacted(input)) {
+          // Opaque values that are resolved downstream. We don't walk them
+          // because it would strip their prototype, resulting in a plain object
+          // that downstream consumers can't interpret. Redacted additionally
+          // stays wrapped to preserve the secrecy boundary.
           return input;
         } else if (Array.isArray(input)) {
           return yield* Effect.all(input.map(resolveInput), {
@@ -424,6 +433,15 @@ export const make = <A>(
         } else if (Output.isEffectExpr(expr)) {
           const upstream = yield* resolveOutput(expr.expr);
           return Output.hasOutputs(upstream) ? expr : yield* expr.f(upstream);
+        } else if (Output.isFlatMapExpr(expr)) {
+          const upstream = yield* resolveOutput(expr.expr);
+          // Source still unresolved -> keep the flatMap intact for a later pass.
+          // Otherwise run `f` to produce the next Output and resolve into it.
+          return Output.hasOutputs(upstream)
+            ? expr
+            : yield* resolveOutput(
+                Output.asOutput(expr.f(upstream)) as Output.Expr<any>,
+              );
         } else if (Output.isAllExpr(expr)) {
           return yield* Effect.all(expr.outs.map(resolveOutput), {
             concurrency: "unbounded",
@@ -705,7 +723,10 @@ export const make = <A>(
                 .pipe(providePlanScope(fqn, adoptInstanceId));
               if (readResult !== undefined) {
                 const isUnowned = Unowned.is(readResult);
-                if (isUnowned && !(yield* shouldAdopt)) {
+                // A resource-scoped `adopt(...)` (captured on the resource at
+                // registration) overrides the stack/CLI default.
+                const adoptThis = resource.Adopt ?? (yield* shouldAdopt);
+                if (isUnowned && !adoptThis) {
                   return yield* new OwnedBySomeoneElse({
                     message:
                       `Cannot adopt resource '${fqn}' (${resource.Type}): ` +
@@ -1220,6 +1241,7 @@ export const make = <A>(
                     Binding: undefined!,
                     Provider: Provider(resourceType),
                     RemovalPolicy: oldState.removalPolicy,
+                    Adopt: undefined,
                     RuntimeContext: undefined!,
                     Providers: undefined,
                   } as ResourceLike,
