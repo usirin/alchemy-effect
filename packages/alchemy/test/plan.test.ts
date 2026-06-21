@@ -2105,6 +2105,63 @@ describe("raw Resource refs in props are tracked as upstream dependencies", () =
   );
 });
 
+// Teardown delete-ordering rests on the referenced resource landing in the
+// referencing resource's `downstream`, even when the reference sits inside a
+// *binding's* `data` (not a prop). This is the `Cloudflare.FlagshipApp` shape:
+// a Worker's init binds the app via
+//   worker.bind(sid, { bindings: [{ type: "flagship", appId: app.appId }] })
+// so the app must carry the worker in `downstream` — without it `collectGarbage`
+// deletes the app concurrently with the worker that still references it and CF
+// rejects with `Conflict: cannot delete app … referenced by Worker script(s)`.
+//
+// The edge is only captured when the reference is a live `Output` expr (an
+// attribute access like `app.appId`, which `upstreamAny` resolves to the app's
+// FQN). A value that was *resolved* to a plain string before reaching the
+// binding data carries no resource ref, so no edge lands — the second case below
+// pins that boundary so a future change that eagerly resolves binding attrs is
+// caught as the delete-ordering regression it would be.
+describe("resource refs inside binding data are tracked as upstream dependencies", () => {
+  test(
+    "an attribute ref in a binding's nested data populates the upstream's downstream",
+    Effect.gen(function* () {
+      const plan = yield* Effect.gen(function* () {
+        const App = yield* BindingTarget("App", { name: "app" });
+        const Worker = yield* Function("Worker", { name: "worker" });
+        // Mirror FlagshipBindingPolicyLive: a worker binds the app, carrying a
+        // live attribute ref (`App.string` stands in for `app.appId`) nested
+        // inside `data.bindings[0]`.
+        yield* Worker.bind("App", {
+          bindings: [{ type: "flagship", name: "App", appId: App.string }],
+        } as any);
+      }).pipe(makePlan);
+
+      // The app deletes AFTER the worker (worker is its downstream dependent).
+      expect(plan.resources.App!.downstream).toEqual(["Worker"]);
+      expect(plan.resources.Worker!.downstream).toEqual([]);
+    }),
+  );
+
+  test(
+    "a binding whose data was resolved to a plain value carries no upstream edge",
+    Effect.gen(function* () {
+      const plan = yield* Effect.gen(function* () {
+        const App = yield* BindingTarget("App", { name: "app" });
+        const Worker = yield* Function("Worker", { name: "worker" });
+        // A resolved string — no live `Output` ref — so there is nothing for
+        // `upstreamAny` to extract and no delete-ordering edge is created.
+        yield* Worker.bind("App", {
+          bindings: [
+            { type: "flagship", name: "App", appId: "resolved-app-id" },
+          ],
+        } as any);
+      }).pipe(makePlan);
+
+      expect(plan.resources.App!.downstream).toEqual([]);
+      expect(plan.resources.Worker!.downstream).toEqual([]);
+    }),
+  );
+});
+
 describe("stable properties should not cause downstream changes", () => {
   const subtest = (
     description: string,
